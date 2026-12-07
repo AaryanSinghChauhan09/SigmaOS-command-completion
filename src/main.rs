@@ -1,20 +1,18 @@
-//! SigmaOS-command-completion — CLI over the persistent completion store.
+//! SigmaOS-command-completion — generate/install bash completions.
 //!
 //! Commands:
-//!   completion add <id> <name> [kind] [detail]
-//!   completion list
-//!   event add <id> <subject> [detail] [timestamp]
-//!   event list
-//!   stats
+//!   completion generate TOOL [--help-file FILE]
+//!   completion install TOOL --help-file FILE [--dir DIR]
+//!   completion uninstall TOOL [--dir DIR]
+//!   completion list [--dir DIR]
 //!
-//! Store location: `--store PATH`, `$SIGMAOS_COMMAND_COMPLETION_STORE`, else
-//! `$XDG_STATE_HOME/sigmaos/command-completion.db`.
+//! `install` runs `TOOL --help` itself when no help source is given.
+//! Dir: `--dir`, `$SIGMAOS_COMPLETION_DIR`, else XDG completions dir.
 
 use std::path::PathBuf;
-use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, ExitCode};
 
-use command_completion::{CommandCompletion, Completion, Event};
+use command_completion::{default_dir, install, installed, parse_help, uninstall};
 
 fn fail(msg: impl std::fmt::Display) -> ExitCode {
     eprintln!("sigmaos-command-completion: {msg}");
@@ -23,142 +21,116 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: sigmaos-command-completion [--store PATH] <command>\n\
+        "usage: sigmaos-command-completion <command>\n\
          \n\
          commands:\n\
-         \x20 completion add <id> <name> [kind] [detail]\n\
-         \x20 completion list\n\
-         \x20 event add <id> <subject> [detail] [timestamp]\n\
-         \x20 event list\n\
-         \x20 stats"
+         \x20 generate TOOL --help-file FILE\n\
+         \x20 install TOOL [--help-file FILE] [--dir DIR]\n\
+         \x20 uninstall TOOL [--dir DIR]\n\
+         \x20 list [--dir DIR]"
     );
     std::process::exit(2);
 }
 
-fn store_path(args: &[String]) -> Result<(PathBuf, Vec<String>), ExitCode> {
-    let mut path = std::env::var("SIGMAOS_COMMAND_COMPLETION_STORE")
-        .map(PathBuf::from)
-        .ok()
-        .or_else(|| {
-            std::env::var("XDG_STATE_HOME")
-                .ok()
-                .map(|d| PathBuf::from(d).join("sigmaos/command-completion.db"))
-        })
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/sigmaos/command-completion.db"))
-        })
-        .unwrap_or_else(|| PathBuf::from("command-completion.db"));
-    let mut rest = Vec::new();
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--store" {
-            match it.next() {
-                Some(p) => path = PathBuf::from(p),
-                None => return Err(fail("--store requires a path")),
-            }
-        } else {
-            rest.push(a.clone());
+/// Find `--flag VALUE` or `--flag=VALUE` style args.
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    for (i, a) in args.iter().enumerate() {
+        if a == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(v) = a.strip_prefix(&format!("{flag}=")) {
+            return Some(v.to_string());
         }
     }
-    Ok((path, rest))
+    None
 }
 
-fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+/// Get help text: explicit file, else run `tool --help`.
+fn help_text(tool: &str, args: &[String]) -> Result<String, String> {
+    if let Some(f) = flag_value(args, "--help-file") {
+        return std::fs::read_to_string(&f).map_err(|e| format!("read {f}: {e}"));
+    }
+    let out = Command::new(tool)
+        .arg("--help")
+        .output()
+        .map_err(|e| format!("run `{tool} --help`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("`{tool} --help` exited {}", out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
         usage();
     }
-    let (path, rest) = match store_path(&args) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut store = match CommandCompletion::load_from(&path) {
-        Ok(s) => s,
-        Err(e) => return fail(format!("cannot load {}: {e}", path.display())),
-    };
-    let (cmd, rest) = match rest.split_first() {
-        Some((c, sub)) => (c.as_str(), sub),
-        None => usage(),
-    };
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
 
-    let mut dirty = false;
     match cmd {
-        "completion" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, name) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(n)) => (i.clone(), n.clone()),
-                    _ => usage(),
-                };
-                let kind = rest.get(3).cloned().unwrap_or_else(|| "default".into());
-                let detail = rest.get(4).cloned().unwrap_or_default();
-                match store.add_completion(Completion {
-                    id,
-                    name,
-                    kind,
-                    detail,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
+        "generate" => {
+            let Some(tool) = rest.first() else { usage() };
+            match help_text(tool, &rest[1..]).and_then(|h| {
+                parse_help(tool, &h)
+                    .map(|c| command_completion::render_bash(&c))
+                    .map_err(|e| e.to_string())
+            }) {
+                Ok(bash) => {
+                    print!("{bash}");
+                    ExitCode::SUCCESS
                 }
+                Err(e) => fail(e),
             }
-            Some("list") => {
-                for it in store.completions() {
-                    println!("{}\t{}\t{}\t{}", it.id, it.name, it.kind, it.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "event" => match rest.first().map(String::as_str) {
-            Some("add") => {
-                let (id, subject) = match (rest.get(1), rest.get(2)) {
-                    (Some(i), Some(s)) => (i.clone(), s.clone()),
-                    _ => usage(),
-                };
-                let detail = rest.get(3).cloned().unwrap_or_default();
-                let timestamp = match rest.get(4) {
-                    Some(t) => match t.parse::<u64>() {
-                        Ok(v) => v,
-                        Err(_) => return fail(format!("invalid timestamp: {t}")),
-                    },
-                    None => now(),
-                };
-                match store.add_event(Event {
-                    id,
-                    subject,
-                    detail,
-                    timestamp,
-                }) {
-                    Ok(()) => dirty = true,
-                    Err(e) => return fail(e),
-                }
-            }
-            Some("list") => {
-                for e in store.events() {
-                    println!("{}\t{}\t{}\t{}", e.id, e.subject, e.timestamp, e.detail);
-                }
-            }
-            _ => usage(),
-        },
-        "stats" => {
-            println!("completions: {}", store.completion_count());
-            println!("events: {}", store.event_count());
         }
+        "install" => {
+            let Some(tool) = rest.first() else { usage() };
+            let dir = flag_value(&rest[1..], "--dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_dir);
+            match help_text(tool, &rest[1..])
+                .and_then(|h| parse_help(tool, &h).map_err(|e| e.to_string()))
+                .and_then(|spec| install(&dir, &spec).map_err(|e| e.to_string()))
+            {
+                Ok(p) => {
+                    println!("installed {}", p.display());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "uninstall" => {
+            let Some(tool) = rest.first() else { usage() };
+            let dir = flag_value(&rest[1..], "--dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_dir);
+            match uninstall(&dir, tool) {
+                Ok(()) => {
+                    println!("removed completion for {tool}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        "list" => {
+            let dir = flag_value(rest, "--dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(default_dir);
+            match installed(&dir) {
+                Ok(names) => {
+                    for n in names {
+                        println!("{n}");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(e) => fail(e),
+            }
+        }
+        _ if has_flag(rest, "--help") => usage(),
         _ => usage(),
     }
-
-    if dirty {
-        if let Err(e) = store.save_to(&path) {
-            return fail(format!("cannot save {}: {e}", path.display()));
-        }
-    }
-    ExitCode::SUCCESS
 }

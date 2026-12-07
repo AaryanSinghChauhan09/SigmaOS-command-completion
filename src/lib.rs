@@ -1,240 +1,298 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-command-completion: command completion component model.
+//! SigmaOS-command-completion: shell completion generation and install.
 //!
-//! Real implementation: completions, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses a tool's `--help` output into a completion spec (subcommands
+//! and long options), renders a bash completion function, and installs
+//! it into a completions directory (`~/.local/share/bash-completion/
+//! completions` by default, `$SIGMAOS_COMPLETION_DIR` or `dir`
+//! parameter overridable). Install/remove operate on real files;
+//! malformed names and traversal are rejected.
 
-use std::collections::BTreeMap;
 use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Completion {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
+use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
-pub enum CommandCompletionError {
-    EmptyCompletionName,
-    DuplicateCompletion(String),
-    EmptyEventSubject,
+pub enum CompletionError {
     Io(std::io::Error),
-    CorruptLine(usize),
+    EmptyToolName,
+    InvalidToolName(String),
+    NoSubcommands,
 }
 
-impl fmt::Display for CommandCompletionError {
+impl fmt::Display for CompletionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyCompletionName => write!(f, "completion name must not be empty"),
-            Self::DuplicateCompletion(id) => write!(f, "duplicate completion {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
             Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::EmptyToolName => write!(f, "tool name must not be empty"),
+            Self::InvalidToolName(n) => write!(f, "invalid tool name {n:?}"),
+            Self::NoSubcommands => write!(f, "no subcommands parsed from help output"),
         }
     }
 }
 
-impl std::error::Error for CommandCompletionError {}
+impl std::error::Error for CompletionError {}
 
-pub struct CommandCompletion {
-    pub name: String,
-    completions: BTreeMap<String, Completion>,
-    events: BTreeMap<String, Event>,
+impl From<std::io::Error> for CompletionError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
 }
 
-impl CommandCompletion {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            completions: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Parsed completion spec for one command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    /// Command name (completion file basename).
+    pub tool: String,
+    /// First-word subcommands.
+    pub subcommands: Vec<String>,
+    /// Long options (`--foo`).
+    pub options: Vec<String>,
+}
+
+/// Extract subcommands and long options from `--help` text.
+///
+/// Handles the common shapes:
+/// - `commands:`/`Commands:` sections listing `name ...` rows
+/// - `Usage: tool <command>` lines
+/// - indented `  subcmd [args]` rows
+/// - `--long-option` tokens anywhere
+pub fn parse_help(tool: &str, help: &str) -> Result<Completion, CompletionError> {
+    if tool.trim().is_empty() {
+        return Err(CompletionError::EmptyToolName);
+    }
+    validate_tool(tool)?;
+
+    let mut subcommands = Vec::new();
+    let mut options = Vec::new();
+    let mut in_commands = false;
+
+    for raw in help.lines() {
+        let line = raw.trim_end();
+        let t = line.trim();
+        if t.is_empty() {
+            in_commands = false;
+            continue;
         }
-    }
-
-    pub fn add_completion(&mut self, item: Completion) -> Result<(), CommandCompletionError> {
-        if item.name.trim().is_empty() {
-            return Err(CommandCompletionError::EmptyCompletionName);
-        }
-        let id = item.id.clone();
-        if self.completions.contains_key(&id) {
-            return Err(CommandCompletionError::DuplicateCompletion(id.clone()));
-        }
-        self.completions.insert(id, item);
-        Ok(())
-    }
-
-    pub fn completion_count(&self) -> usize {
-        self.completions.len()
-    }
-
-    pub fn get_completion(&self, id: &str) -> Option<&Completion> {
-        self.completions.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), CommandCompletionError> {
-        if event.subject.trim().is_empty() {
-            return Err(CommandCompletionError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn completions(&self) -> impl Iterator<Item = &Completion> {
-        self.completions.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.completions.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, CommandCompletionError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(CommandCompletionError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || CommandCompletionError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_completion(Completion {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        // Long options anywhere.
+        for tok in t.split_whitespace() {
+            if tok.starts_with("--") {
+                let opt = tok.trim_end_matches([',', '.']);
+                if opt.len() > 2 && !options.iter().any(|o| o == opt) {
+                    options.push(opt.to_string());
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
+        // Section headers.
+        let lower = t.to_lowercase();
+        if lower.starts_with("commands:") || lower.starts_with("subcommands:") {
+            in_commands = true;
+            continue;
+        }
+        if in_commands {
+            // Rows like "  install PKG..." or "- install" — first token
+            // that isn't a bullet/flag is the subcommand.
+            let first = t
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('-')
+                .trim_end_matches(':');
+            if !first.is_empty()
+                && !first.starts_with('-')
+                && first != "usage:"
+                && !subcommands.iter().any(|s| s == first)
+                && first
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+            {
+                subcommands.push(first.to_string());
+            }
+            continue;
+        }
+        // Usage line: "Usage: tool <command> [args]" — capture words in
+        // angle brackets that aren't the tool name itself.
+        if let Some(rest) = t
+            .strip_prefix("Usage:")
+            .or_else(|| t.strip_prefix("usage:"))
+        {
+            for word in rest.split_whitespace() {
+                let w = word.trim_matches(|c: char| c == '<' || c == '>' || c == '[' || c == ']');
+                if w.eq_ignore_ascii_case(tool) || w.is_empty() {
+                    continue;
+                }
+                if w.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+                    && !w.starts_with('-')
+                    && !subcommands.iter().any(|s| s == w)
+                {
+                    subcommands.push(w.to_string());
+                }
+            }
+        }
     }
+
+    if subcommands.is_empty() {
+        return Err(CompletionError::NoSubcommands);
+    }
+    Ok(Completion {
+        tool: tool.to_string(),
+        subcommands,
+        options,
+    })
+}
+
+/// Render a bash completion function for the spec.
+pub fn render_bash(c: &Completion) -> String {
+    let subs = c.subcommands.join(" ");
+    let opts = c.options.join(" ");
+    format!(
+        "# generated by sigmaos-command-completion\n\
+         _{tool}_completion() {{\n\
+         \x20    local cur prev\n\
+         \x20    COMPREPLY=()\n\
+         \x20    cur=\"${{COMP_WORDS[COMP_CWORD]}}\"\n\
+         \x20    prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"\n\
+         \x20    if [[ $COMP_CWORD -eq 1 ]]; then\n\
+         \x20        COMPREPLY=( $(compgen -W \"{subs} {opts}\" -- \"$cur\") )\n\
+         \x20    else\n\
+         \x20        COMPREPLY=( $(compgen -W \"{opts}\" -- \"$cur\") )\n\
+         \x20    fi\n\
+         \x20    return 0\n\
+         }}\n\
+         complete -F _{tool}_completion {tool}\n",
+        tool = c.tool,
+        subs = subs,
+        opts = opts
+    )
+}
+
+fn validate_tool(name: &str) -> Result<(), CompletionError> {
+    if name.contains('/')
+        || name.contains('\\')
+        || name == "."
+        || name == ".."
+        || name.chars().any(|c| c.is_whitespace())
+    {
+        return Err(CompletionError::InvalidToolName(name.to_string()));
+    }
+    Ok(())
+}
+
+/// Completion install root. Default XDG data dir; env or explicit dir
+/// overrides.
+pub fn default_dir() -> PathBuf {
+    std::env::var_os("SIGMAOS_COMPLETION_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .map(|d| PathBuf::from(d).join("bash-completion/completions"))
+        })
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".local/share/bash-completion/completions"))
+                .unwrap_or_else(|| PathBuf::from("completions"))
+        })
+}
+
+/// Install a completion file for `tool` into `dir`.
+pub fn install(dir: &Path, spec: &Completion) -> Result<PathBuf, CompletionError> {
+    validate_tool(&spec.tool)?;
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(&spec.tool);
+    std::fs::write(&path, render_bash(spec))?;
+    Ok(path)
+}
+
+/// Remove an installed completion file.
+pub fn uninstall(dir: &Path, tool: &str) -> Result<(), CompletionError> {
+    validate_tool(tool)?;
+    let path = dir.join(tool);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(CompletionError::Io(e)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// List installed completion files (bare names, sorted).
+pub fn installed(dir: &Path) -> Result<Vec<String>, CompletionError> {
+    let mut names = Vec::new();
+    match std::fs::read_dir(dir) {
+        Ok(rd) => {
+            for ent in rd {
+                let ent = ent?;
+                if ent.file_type()?.is_file() {
+                    names.push(ent.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+        Err(e) => return Err(e.into()),
+    }
+    names.sort();
+    Ok(names)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_completion(id: &str, name: &str) -> Completion {
-        Completion {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    const HELP: &str = "\
+Usage: sigmaos-foo <command> [args]
+
+commands:
+  install PKG     install a package
+  remove PKG      remove a package
+  status          show status
+
+options:
+  --verbose  verbose output
+  --json     json output
+";
+
+    #[test]
+    fn test_parse_help() {
+        let c = parse_help("sigmaos-foo", HELP).unwrap();
+        assert!(c.subcommands.contains(&"install".to_string()));
+        assert!(c.subcommands.contains(&"remove".to_string()));
+        assert!(c.subcommands.contains(&"status".to_string()));
+        assert!(c.options.contains(&"--verbose".to_string()));
+        assert!(c.options.contains(&"--json".to_string()));
     }
 
     #[test]
-    fn test_create() {
-        let m = CommandCompletion::new("CommandCompletion");
-        assert_eq!(m.name, "CommandCompletion");
-        assert_eq!(m.completion_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn test_parse_no_subcommands_fails() {
+        assert!(matches!(
+            parse_help("x", "just some text"),
+            Err(CompletionError::NoSubcommands)
+        ));
     }
 
     #[test]
-    fn test_add_completion() {
-        let mut m = CommandCompletion::new("CommandCompletion");
-        m.add_completion(sample_completion("a1", "Alpha")).unwrap();
-        assert_eq!(m.completion_count(), 1);
-        assert!(m.get_completion("a1").is_some());
+    fn test_render_contains_complete() {
+        let c = parse_help("sigmaos-foo", HELP).unwrap();
+        let bash = render_bash(&c);
+        assert!(bash.contains("complete -F _sigmaos-foo_completion"));
+        assert!(bash.contains("install"));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = CommandCompletion::new("CommandCompletion");
-        assert!(m.add_completion(sample_completion("x", "   ")).is_err());
+    fn test_install_list_uninstall() {
+        let dir = std::env::temp_dir().join(format!("sigmaos-comp-{}", std::process::id()));
+        let c = parse_help("mytool", HELP).unwrap();
+        install(&dir, &c).unwrap();
+        let list = installed(&dir).unwrap();
+        assert_eq!(list, ["mytool"]);
+        assert!(dir.join("mytool").exists());
+        uninstall(&dir, "mytool").unwrap();
+        assert!(installed(&dir).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_duplicate_rejected() {
-        let mut m = CommandCompletion::new("CommandCompletion");
-        m.add_completion(sample_completion("x", "One")).unwrap();
-        assert!(m.add_completion(sample_completion("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = CommandCompletion::new("CommandCompletion");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn test_traversal_rejected() {
+        assert!(parse_help("../evil", HELP).is_err());
+        let dir = std::env::temp_dir();
+        assert!(uninstall(&dir, "../passwd").is_err());
     }
 }
