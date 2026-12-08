@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-command-completion — generate/install bash completions.
 //!
 //! Commands:
