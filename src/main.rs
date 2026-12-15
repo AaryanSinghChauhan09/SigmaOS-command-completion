@@ -20,17 +20,22 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-command-completion <command>\n\
+const USAGE: &str = "usage: sigmaos-command-completion <command>\n\
          \n\
          commands:\n\
          \x20 generate TOOL --help-file FILE\n\
          \x20 install TOOL [--help-file FILE] [--dir DIR]\n\
          \x20 uninstall TOOL [--dir DIR]\n\
-         \x20 list [--dir DIR]"
-    );
+         \x20 list [--dir DIR]";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    println!("{USAGE}");
+    std::process::exit(0);
 }
 
 /// Find `--flag VALUE` or `--flag=VALUE` style args.
@@ -68,7 +73,7 @@ fn help_text(tool: &str, args: &[String]) -> Result<String, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        usage();
+        help();
     }
     let cmd = args[0].as_str();
     let rest = &args[1..];
