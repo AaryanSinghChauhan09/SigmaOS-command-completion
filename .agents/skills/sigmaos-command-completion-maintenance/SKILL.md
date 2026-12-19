@@ -1,6 +1,6 @@
 ---
 name: sigmaos-command-completion-maintenance
-description: Maintain SigmaOS-command-completion (system): Command Completion
+description: "Maintain SigmaOS-command-completion (system): Command Completion"
 ---
 
 # SigmaOS-command-completion Maintenance & Parity Skill
