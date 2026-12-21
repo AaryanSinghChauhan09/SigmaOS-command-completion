@@ -7,7 +7,7 @@ description = "Command Completion"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-command-completion"]
 depends_on = []
 
 [maturity]
