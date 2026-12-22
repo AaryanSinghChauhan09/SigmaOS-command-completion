@@ -1,6 +1,6 @@
 # SigmaOS-command-completion Component Wiki
 
-Command Completion
+Shell completion generation and install.
 
 ## Component contract
 

@@ -1,6 +1,6 @@
 # SigmaOS-command-completion
 
-- **Description:** Command Completion
+- **Description:** Shell completion generation and install.
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~441 non-empty LOC
 - **Tests:** `tests/` present

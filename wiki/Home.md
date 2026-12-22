@@ -1,10 +1,10 @@
 # SigmaOS-command-completion
 
-Command Completion
+Shell completion generation and install.
 
 ## Overview
 
-`SigmaOS-command-completion` — Command Completion. It follows the fleet-wide
+`SigmaOS-command-completion` — Shell completion generation and install.. It follows the fleet-wide
 engineering principles: single responsibility, fail-fast errors, secure
 defaults, AAA-tested code, and SigmaOS identity only.
 

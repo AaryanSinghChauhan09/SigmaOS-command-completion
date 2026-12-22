@@ -3,7 +3,7 @@ name = "SigmaOS-command-completion"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "Command Completion"
+description = "Shell completion generation and install."
 upstream = []
 
 [contract]
