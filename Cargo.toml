@@ -3,7 +3,7 @@ name = "SigmaOS-command-completion"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS command-completion component - system_utilities"
+description = "Command Completion"
 
 [lib]
 name = "command_completion"
