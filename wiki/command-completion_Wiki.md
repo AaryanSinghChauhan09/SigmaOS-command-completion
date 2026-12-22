@@ -4,7 +4,7 @@ Command Completion
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-command-completion`
 - **Maturity:** Implemented
 - **Language:** rust
 
